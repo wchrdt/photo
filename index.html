@@ -36,7 +36,7 @@ main{padding:calc(env(safe-area-inset-top) + 58px) 0 calc(env(safe-area-inset-bo
 #status{position:fixed;inset:auto 16px 90px;background:var(--card);padding:14px;border-radius:14px;text-align:center;z-index:5}
 #view{position:fixed;inset:0;background:var(--bg);z-index:4;display:flex;flex-direction:column;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
 .bar{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;font-size:14px}
-#stage{flex:1;min-height:0;position:relative;display:flex;align-items:center;justify-content:center;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+#stage{text-align:center;overflow-wrap:anywhere;flex:1;min-height:0;position:relative;display:flex;align-items:center;justify-content:center;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 #stage img,#stage video{max-width:100%;max-height:100%}
 #stage .live{position:absolute;width:100%;height:100%;background:var(--bg)}
 </style>
@@ -67,6 +67,7 @@ const toggle=(set,key,v)=>{set.has(v)?set.delete(v):set.add(v);localStorage.setI
 let zip,items=[],list=[],cur=0,tab='lib',album=null,cols=+localStorage.getItem('cols')||3,url;
 const root=()=>navigator.storage.getDirectory();
 const status=t=>{$('#status').textContent=t;$('#status').hidden=!t};
+const choose=()=>{$('#file').value='';$('#file').click()};
 const base=n=>n.split('/').pop();
 const folder=i=>i.name.split('/').slice(-2,-1)[0];
 
@@ -145,8 +146,8 @@ async function dateOf(it){
 async function viewable(it){
   const b=await blobOf(it);
   if(!/hei[cf]$/.test(it.type))return b;
-  const u=URL.createObjectURL(b),img=new Image();img.src=u;
-  try{await img.decode();return b}catch{}finally{URL.revokeObjectURL(u)}
+  const u=URL.createObjectURL(b),img=new Image(),ready=wait(img,'load');img.src=u;
+  try{await ready;return b}catch{}finally{URL.revokeObjectURL(u)}
   window.heicLoading||=new Promise((ok,no)=>{const s=document.createElement('script');s.src=HEIC;s.onload=ok;s.onerror=no;document.head.append(s)});
   await window.heicLoading;
   return HeicTo({blob:b,type:'image/jpeg',quality:.88});
@@ -167,7 +168,7 @@ async function makeThumb(it){
       const ready=wait(el,'loadeddata');el.src=u;el.play().catch(()=>{});await ready;el.pause();
       const seek=wait(el,'seeked');el.currentTime=Math.min(.5,el.duration/2);await seek;
       w=el.videoWidth;h=el.videoHeight;
-    }else{el=new Image();el.src=u;await el.decode();w=el.naturalWidth;h=el.naturalHeight}
+    }else{el=new Image();const ready=wait(el,'load');el.src=u;await ready;w=el.naturalWidth;h=el.naturalHeight}
     const c=document.createElement('canvas'),s=Math.min(w,h);c.width=c.height=320;
     c.getContext('2d').drawImage(el,(w-s)/2,(h-s)/2,s,s,0,0,320,320);
     const blob=await new Promise(ok=>c.toBlob(ok,'image/jpeg',.75));
@@ -207,7 +208,7 @@ function render(bottom){
   $('#tLib').className=tab==='lib'?'on':'';$('#tAlb').className=tab==='alb'?'on':'';
   if(!zip){
     const w=make('div','');w.id='welcome';
-    const b=make('button','btn','Выбрать ZIP');b.onclick=()=>$('#file').click();
+    const b=make('button','btn','Выбрать ZIP');b.onclick=choose;
     w.append(make('p','','Выберите ZIP с фото и видео. Он останется только на этом устройстве и никуда не отправится.'),b);
     main.append(w);return;
   }
@@ -233,6 +234,7 @@ function render(bottom){
 
 async function show(i){
   cur=i;const it=list[i],stage=$('#stage');
+  const fail=e=>{if(cur===i)stage.textContent=`Не удалось открыть ${base(it.name)}. Причина: ${e?.name||''} ${e?.message||e}`};
   $('#view').hidden=false;
   $('#vdate').textContent=new Date(it.t).toLocaleString('ru',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'});
   $('#fav').textContent=favs.has(it.name)?'♥':'♡';
@@ -244,8 +246,9 @@ async function show(i){
     URL.revokeObjectURL(url);url=URL.createObjectURL(b);
     const m=make(it.video?'video':'img');m.src=url;m.draggable=false;
     if(it.video)m.controls=m.autoplay=m.playsInline=true;
+    m.onerror=()=>fail({message:m.error?'видео, код '+m.error.code:'картинка не читается'});
     stage.replaceChildren(m);
-  }catch{if(cur===i)stage.textContent='Не удалось открыть этот файл в этом браузере'}
+  }catch(e){fail(e)}
 }
 const closeView=()=>{$('#view').hidden=true;$('#stage').textContent='';render();document.querySelectorAll('.grid .cell')[cur]?.scrollIntoView({block:'center'})};
 const step=d=>{if(list[cur+d])show(cur+d)};
@@ -285,6 +288,29 @@ async function clearStore(){
   const d=await root();
   for(const n of['archive.zip','index.json','th'])await d.removeEntry(n,{recursive:true}).catch(()=>{});
 }
+const WORKER=`onmessage=async({data:{file,name}})=>{
+  let handle,at=0,step='запись';
+  try{
+    const dir=await navigator.storage.getDirectory();
+    handle=await(await dir.getFileHandle(name,{create:true})).createSyncAccessHandle();
+    while(at<file.size){
+      step='чтение файла';
+      const chunk=new Uint8Array(await file.slice(at,at+4194304).arrayBuffer());
+      step='запись';
+      if(handle.write(chunk,{at})!==chunk.length)throw new DOMException('мало места','QuotaExceededError');
+      at+=chunk.length;
+      postMessage({p:Math.floor(at/file.size*100)});
+    }
+    handle.flush();handle.close();postMessage({});
+  }catch(e){handle?.close();postMessage({error:step+', '+e.name+' '+e.message})}
+}`;
+const copy=(file,name)=>new Promise((ok,no)=>{
+  const src=URL.createObjectURL(new Blob([WORKER],{type:'text/javascript'})),w=new Worker(src);
+  const end=err=>{w.terminate();URL.revokeObjectURL(src);err?no(Error(err)):ok()};
+  w.onmessage=({data})=>data.p===undefined?end(data.error):status(`Сохраняю копию: ${data.p}%. Не закрывайте вкладку`);
+  w.onerror=e=>end(e.message||'не запустился фоновый процесс');
+  w.postMessage({file,name});
+});
 async function importFile(f){
   let lock,saved=false;
   try{
@@ -296,28 +322,24 @@ async function importFile(f){
     try{
       await navigator.storage.persist?.();
       await clearStore();
-      const out=await(await(await root()).getFileHandle('archive.zip',{create:true})).createWritable();
-      let done=0,last=-1;
-      await f.stream().pipeThrough(new TransformStream({transform(c,ctl){
-        done+=c.length;const p=Math.floor(done/f.size*100);
-        if(p!==last){last=p;status(`Сохраняю копию: ${p}%. Не закрывайте вкладку`)}
-        ctl.enqueue(c);
-      }})).pipeTo(out);
+      await copy(f,'archive.zip');
+      zip=await(await(await root()).getFileHandle('archive.zip')).getFile();
       saved=true;
     }catch(e){
       await clearStore().catch(()=>{});
-      alert('Не удалось сохранить копию (возможно, не хватает места). Галерея будет работать только до закрытия вкладки. Не удаляйте оригинал.');
+      const q=await navigator.storage.estimate?.().catch(()=>null),gb=n=>(n/1e9).toFixed(1)+' ГБ';
+      alert(`Не удалось сохранить копию.\nПричина: ${e.message||e.name}\nАрхив: ${gb(f.size)}${q?`, браузер разрешает ещё ${gb(q.quota-q.usage)}`:''}\nГалерея будет работать до закрытия вкладки. Не удаляйте оригинал.`);
     }
     await scan(saved);status('');render(true);
   }catch(e){status('');alert(e.message)}
   lock?.release();
 }
-$('#file').onchange=e=>{const f=e.target.files[0];e.target.value='';if(f)importFile(f)};
+$('#file').onchange=e=>{const f=e.target.files[0];if(f)importFile(f)};
 ondragover=e=>e.preventDefault();
 ondrop=e=>{e.preventDefault();const f=e.dataTransfer.files[0];if(f)importFile(f)};
 $('#more').onclick=()=>$('#menu').hidden=!$('#menu').hidden;
 $('#menu').onclick=()=>$('#menu').hidden=true;
-$('#pick').onclick=()=>$('#file').click();
+$('#pick').onclick=choose;
 $('#dl').onclick=async()=>{
   if(!zip)return;
   if(!window.showSaveFilePicker)return download(zip,'photos.zip');
